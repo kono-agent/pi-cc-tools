@@ -523,6 +523,12 @@ export function describeToolActivity(name: string, args: any): string {
 			const description = clip(str("description"), 50);
 			return description ? `Waiting for agent: ${description}` : "Waiting for an agent";
 		}
+		case "subagent": {
+			const prompt = clip(str("prompt", "prompt_file"), 50);
+			return prompt ? `Waiting for subagent: ${prompt}` : "Waiting for a subagent";
+		}
+		case "subagent_wait":
+			return "Waiting for subagent result";
 		case "ask_user_question":
 		case "questionnaire":
 		case "question":

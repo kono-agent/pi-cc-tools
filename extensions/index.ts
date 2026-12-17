@@ -584,7 +584,17 @@ function isToolExecutionLike(value: unknown): value is { toolName: string; toolC
 	return typeof candidate.toolName === "string" && typeof candidate.toolCallId === "string";
 }
 
-const AGENT_FAMILY_TOOL_NAMES = new Set(["Agent", "Agents", "get_subagent_result", "steer_subagent"]);
+// simple-subagent's tools join the agent family so their pending rows breathe;
+// the result rows below carry the progress itself.
+const AGENT_FAMILY_TOOL_NAMES = new Set([
+	"Agent",
+	"Agents",
+	"get_subagent_result",
+	"steer_subagent",
+	"subagent",
+	"subagent_wait",
+	"subagent_kill",
+]);
 
 function isAgentFamilyToolName(name: unknown): boolean {
 	return typeof name === "string" && AGENT_FAMILY_TOOL_NAMES.has(name);
@@ -3295,6 +3305,97 @@ function renderAgentToolResult(result: any, expanded: boolean, isPartial: boolea
 	setToolStatus(ctx, "error");
 	const reason = status === "aborted" ? "Aborted (max turns exceeded)" : `Error: ${details.error ?? "unknown"}`;
 	return makeText(ctx.lastComponent, withBranch(`${theme.fg("error", reason)}${statsSuffix}`, theme));
+}
+
+/**
+ * Result rows for simple-subagent's `subagent` / `subagent_wait` tools, or
+ * undefined to use the generic rendering. The tool streams its child's output
+ * through onUpdate (details.running while live), so the running row always
+ * shows the progress line — cc's liveToolPreview default must not hide it.
+ */
+function renderSimpleSubagentResult(
+	result: any,
+	expanded: boolean,
+	isPartial: boolean,
+	theme: Theme,
+	ctx: any,
+): Text | undefined {
+	const details = result?.details;
+	if (details === null || typeof details !== "object") return undefined;
+	const text = getTextContent(result).trim();
+	const id = typeof details.id === "string" && details.id !== "" ? details.id : "";
+	const output = typeof details.output === "string" ? details.output : "";
+
+	// Background dispatch ack: the child runs detached; the row names the id.
+	if (id !== "" && details.running === true && output === "") {
+		setToolStatus(ctx, "success");
+		return makeText(
+			ctx.lastComponent,
+			withBranch(`${theme.fg("dim", "Running in background")}${theme.fg("muted", ` (${id})`)}`, theme),
+		);
+	}
+
+	// Running (foreground partial updates, or a background child still live):
+	// the last line of the child's output so far, else the streamed status.
+	if (isPartial || details.running === true) {
+		syncToolCallStatus(ctx);
+		if (ctx?.state?._toolStatus === "pending") setupBlinkTimer(ctx);
+		const outLines = output.split("\n").filter((line: string) => line.trim().length > 0);
+		const progress = outLines.length > 0 ? outLines[outLines.length - 1] : text || "Subagent running…";
+		const idSuffix = id !== "" ? theme.fg("muted", ` (${id})`) : "";
+		return makeText(ctx.lastComponent, withBranch(`${theme.fg("dim", progress)}${idSuffix}`, theme));
+	}
+
+	clearBlinkTimer(ctx);
+	const turns = Number(details.turns);
+	const durationMs = Number(details.durationMs);
+	const stats = [
+		Number.isFinite(turns) && turns > 0 ? `${turns} turn${turns === 1 ? "" : "s"}` : "",
+		Number.isFinite(durationMs) && durationMs > 0 ? formatWorkedDuration(durationMs) : "",
+	]
+		.filter(Boolean)
+		.join(" · ");
+	const statsSuffix = stats ? theme.fg("muted", ` · ${stats}`) : "";
+
+	if (ctx.isError) {
+		setToolStatus(ctx, "error");
+		const lines = text ? text.split("\n") : [];
+		const status = lines[0] || "Failed";
+		if (!expanded || lines.length <= 1) {
+			return makeText(ctx.lastComponent, withBranch(theme.fg("error", status), theme));
+		}
+		const preview = buildPreviewText(
+			lines.slice(1),
+			true,
+			theme,
+			previewLimit(),
+			lines.length - 1,
+			(line) => theme.fg("dim", line || " "),
+		);
+		return makeText(ctx.lastComponent, withBranch(`${theme.fg("error", status)}\n${preview}`, theme));
+	}
+
+	setToolStatus(ctx, "success");
+	const label = theme.fg("success", "Done");
+	if (!expanded || text === "") {
+		return makeText(
+			ctx.lastComponent,
+			withBranch(`${label}${statsSuffix}${text ? toolOutputDetailHint(theme, expanded) : ""}`, theme),
+		);
+	}
+	const lines = text.split("\n");
+	// The content's first line is the tool's own "Subagent completed in …" header;
+	// the row already carries label + stats, so the preview starts at the output.
+	const body = lines[0].startsWith("Subagent completed") ? lines.slice(1) : lines;
+	const preview = buildPreviewText(
+		body,
+		true,
+		theme,
+		previewLimit(),
+		body.length,
+		(line) => theme.fg("dim", line || " "),
+	);
+	return makeText(ctx.lastComponent, withBranch(`${label}${statsSuffix}\n${preview}`, theme));
 }
 
 /** A finished background agent's notice, drawn like a finished tool row. */
@@ -8039,6 +8140,14 @@ function summarizeOpenAiToolCall(name: string, args: any, theme: Theme, sp: (pat
 			return getStringArg(args, "agent_id") || theme.fg("muted", "agent result");
 		case "steer_subagent":
 			return getStringArg(args, "agent_id") || theme.fg("muted", "steer agent");
+		case "subagent": {
+			const prompt = summarizeText(getStringArg(args, "prompt", "prompt_file") || "run subagent", 72);
+			return args?.background === true ? `${prompt} ${theme.fg("muted", "(background)")}` : prompt;
+		}
+		case "subagent_wait":
+			return getStringArg(args, "id") || theme.fg("muted", "wait for subagent");
+		case "subagent_kill":
+			return getStringArg(args, "id") || theme.fg("muted", "kill subagent");
 		case "TaskCreate":
 			return summarizeText(getStringArg(args, "subject") || "create task", 72);
 		case "TaskList":
@@ -8194,6 +8303,10 @@ function renderOpenAiToolResult(name: string, result: any, expanded: boolean, is
 	if (name === "Agent") {
 		const agentRow = renderAgentToolResult(result, expanded, isPartial, theme, ctx);
 		if (agentRow) return agentRow;
+	}
+	if (name === "subagent" || name === "subagent_wait") {
+		const subagentRow = renderSimpleSubagentResult(result, expanded, isPartial, theme, ctx);
+		if (subagentRow) return subagentRow;
 	}
 	if (isPartial) {
 		return makeText(ctx.lastComponent, runningPreviewBlock(result, theme.fg("dim", `${humanizeToolName(name)}...`), expanded, theme, ctx));

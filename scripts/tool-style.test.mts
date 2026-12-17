@@ -195,6 +195,50 @@ test("pi-subagents' Agent rows, notices and widget use tool-row markers", () => 
 	assert.ok(!failedRaw[1].includes("\n"));
 });
 
+test("simple-subagent rows show live progress, background acks, and completion stats", () => {
+	// Running: the child's output tail streams into the row even with liveToolPreview off.
+	const running = new ToolExecutionComponent("subagent", "subagent-run", { prompt: "fix the tests" }, { showImages: false }, undefined, ui, cwd) as any;
+	running.setArgsComplete();
+	running.updateResult(
+		{
+			content: [{ type: "text", text: "still going" }],
+			details: { running: true, prompt: "fix the tests", output: "editing stats.py\nstill going", exitCode: null, durationMs: 4000, turns: 2 },
+		},
+		true,
+	);
+	const runningLines = visible(running.render(100));
+	assert.match(runningLines[0], /^ [●○] Subagent fix the tests/);
+	assert.ok(runningLines.some((line) => /└ still going/.test(line)), runningLines.join(" / "));
+	assert.ok(!runningLines.some((line) => /editing stats\.py/.test(line)), `only the tail shows: ${runningLines.join(" / ")}`);
+
+	// Background dispatch ack: the row names the id.
+	const ack = finishedRow("subagent", { prompt: "x", background: true }, "Subagent sub-1-1 is running in the background.", {
+		id: "sub-1-1", running: true, prompt: "x", output: "", exitCode: null, durationMs: 0, turns: 0,
+	}, undefined);
+	const ackLines = visible(ack.render(100));
+	assert.ok(ackLines.some((line) => /└ Running in background \(sub-1-1\)/.test(line)), ackLines.join(" / "));
+
+	// Done: stats from details, output behind ctrl+o.
+	const done = finishedRow("subagent", { prompt: "fix the tests" }, "Subagent completed in 5s (2 turns, exit 0).\n\nAll tests pass.", {
+		prompt: "fix the tests", output: "All tests pass.", exitCode: 0, durationMs: 5200, turns: 2,
+	}, undefined);
+	const doneLines = visible(done.render(100));
+	assert.match(doneLines[1], /└ Done · 2 turns · 5s/);
+	done.setExpanded(true);
+	const expandedLines = visible(done.render(100));
+	assert.ok(expandedLines.some((line) => /All tests pass/.test(line)), expandedLines.join(" / "));
+
+	// Failed: the tool's own first line is the status.
+	const failed = new ToolExecutionComponent("subagent", "subagent-fail", { prompt: "x" }, { showImages: false }, undefined, ui, cwd) as any;
+	failed.setArgsComplete();
+	failed.updateResult(
+		{ content: [{ type: "text", text: "Subagent failed (exit 1, 3s, 1 turns):\nboom" }], details: { prompt: "x", output: "boom", exitCode: 1, durationMs: 3000, turns: 1 }, isError: true },
+		false,
+	);
+	const failedLines = visible(failed.render(100));
+	assert.ok(failedLines.some((line) => /└ Subagent failed \(exit 1, 3s, 1 turns\):/.test(line)), failedLines.join(" / "));
+});
+
 test("the status line under a command is dim, as in pi-polish; errors stay red", () => {
 	const dim = themes.theme.getFgAnsi("dim");
 	const error = themes.theme.getFgAnsi("error");
